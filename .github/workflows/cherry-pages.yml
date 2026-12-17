@@ -1,0 +1,107 @@
+name: Publish verified Cherry feed
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published signed Cherry release tag
+        required: true
+        default: v1.5.1
+permissions:
+  contents: read
+concurrency:
+  group: cherry-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'TRechee/cherry-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Download the exact published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$ ]]
+          name="Cherry-${RELEASE_TAG#v}-Windows-x64-Setup.exe"
+          draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          test "$draft" = false
+          mkdir -p "$RUNNER_TEMP/cherry-release" site/releases
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --pattern latest.json --pattern latest.json.sig --dir "$RUNNER_TEMP/cherry-release"
+      - name: Verify Cherry signature and exact installer before publishing
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, json, os, shutil, subprocess
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'cherry-release'
+          tag = os.environ['RELEASE_TAG']
+          version = tag[1:]
+          name = f'Cherry-{version}-Windows-x64-Setup.exe'
+          url = f'https://trechee.github.io/cherry-releases/releases/{name}'
+          manifest = root / 'latest.json'
+          detached = root / 'latest.json.sig'
+          if not 1 <= manifest.stat().st_size <= 16384 or detached.stat().st_size != 64:
+              raise SystemExit('Invalid metadata size')
+          raw = detached.read_bytes()
+          def der_integer(x):
+              x = x.lstrip(b'\x00') or b'\x00'
+              if x[0] & 128:
+                  x = b'\x00' + x
+              return bytes((2,len(x))) + x
+          pair = der_integer(raw[:32]) + der_integer(raw[32:])
+          signature = root / 'signature.der'
+          signature.write_bytes(bytes((48,len(pair))) + pair)
+          key = root / 'public.der'
+          key.write_bytes(base64.b64decode('MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkzmH6kKPzMfP/xEGDbSpz2E/5hEpalvcCaYBxp220UBhD+x1taeA2C9GgmfIiLGc64xx18hnONizbqUpPV5bBw==', validate=True))
+          subprocess.run(['openssl','dgst','-sha256','-keyform','DER','-verify',str(key),'-signature',str(signature),str(manifest)], check=True)
+          def no_duplicates(fields):
+              out = dict(fields)
+              if len(out) != len(fields):
+                  raise ValueError('Duplicate metadata field')
+              return out
+          data = json.loads(manifest.read_bytes(), object_pairs_hook=no_duplicates)
+          installer = root / name
+          size = installer.stat().st_size
+          if not 1 <= size <= 256*1024*1024:
+              raise SystemExit('Installer size outside allowed range')
+          with installer.open('rb') as f:
+              digest = hashlib.file_digest(f,'sha256').hexdigest()
+          expected = dict(schema=1,version=version,platform='win-x64',size=size,sha256=digest,url=url)
+          if not isinstance(data,dict) or not isinstance(data.get('sha256'),str) or type(data.get('schema')) is not int or type(data.get('size')) is not int:
+              raise SystemExit('Invalid metadata schema')
+          if dict(data,sha256=data['sha256'].lower()) != expected:
+              raise SystemExit('Signed metadata does not match the installer')
+          shutil.copyfile(installer,Path('site/releases') / name)
+          shutil.copyfile(manifest,'site/latest.json')
+          shutil.copyfile(detached,'site/latest.json.sig')
+          page = Path('docs/index.html').read_text(encoding='utf-8')
+          status = f'<a href="releases/{name}">Скачать Cherry {version} для Windows x64</a><p>Доверенная подпись Windows зависит от выпуска. Не отключайте защиту Windows.</p>'
+          if 'Пока установщик не опубликован.' not in page:
+              raise SystemExit('Missing landing page placeholder')
+          Path('site/index.html').write_text(page.replace('<p>Пока установщик не опубликован.</p>', status), encoding='utf-8')
+          PY
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy verified files to Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
